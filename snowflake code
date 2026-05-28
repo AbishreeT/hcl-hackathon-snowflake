@@ -1,0 +1,219 @@
+use role accountadmin;
+use warehouse compute_wh;
+use database hcldb;
+use schema cdr;
+
+--CREATION-- 
+  create table cdr_raw (
+    call_id number,
+    caller string,
+    receiver string,
+    duration number,
+    call_type string,
+    tower_id string,
+    time_stamp timestamp
+   );
+
+  create table customer_master (
+    phone_number varchar(15),
+    customer_name varchar(50),
+    plan_type varchar(50)
+   );
+
+  create table tower_master (
+    tower_id string,
+    region varchar(50),
+    city varchar(50)
+   );
+
+--STAGING--
+  create or replace stage cdr_raw_stage;
+  create or replace stage customer_master_stage;
+  create or replace stage tower_master_stage;
+
+  create or replace file format cdr_raw_format  type='CSV' field_delimiter=','
+  record_delimiter='\n' skip_header=1;
+  
+  create or replace file format  customer_master_format type='CSV' field_delimiter=','
+  record_delimiter='\n' skip_header=1;
+
+  create or replace file format tower_master_format type='CSV' field_delimiter=','
+  record_delimiter='\n' skip_header=1;
+
+  show file formats;
+
+  copy into cdr_raw from @cdr_raw_stage file_format=(format_name=cdr_raw_format);
+  select * from cdr_raw;
+
+  copy into customer_master from @customer_master_stage file_format=(format_name=customer_master_format);
+  select * from customer_master;
+
+  copy into tower_master from @tower_master_stage file_format=(format_name=tower_master_format);
+  select * from tower_master;
+
+--TRANSFORMATION--
+  create or replace table transformed_cdr(
+  call_id number primary key, 
+  customer_id string not null,
+  phone_number string not null,
+  call_date timestamp not null,
+  duration number check(duration >= 0),
+  call_type string not null,
+  revenue number check(revenue >= 0),
+  isinternational number check(isinternational in (0,1)));
+
+    insert into transformed_cdr
+  select distinct
+   call_id,
+  caller as customer_id,
+  receiver as phone_number,
+  time_stamp as call_date,
+  nvl(duration,0) as duration,
+  call_type,
+  nvl(duration,0) * 0.02 as revenue,
+  case when call_type='int' then 1
+  else 0
+  end as isinternational
+  from cdr_raw;
+    
+  select * from TRANSFORMED_CDR order by call_id;
+
+  create or replace stage export_stage;
+
+  copy into @export_stage
+  from transformed_cdr
+  file_format = (
+    type = csv
+    field_delimiter = ','
+    compression = none
+  )
+   header = true
+   single = true
+   overwrite = true;
+
+   list @export_stage;
+
+   select $1,$2,$3,$4,$5,$6,$7,$8
+   from @export_stage;
+
+
+ 
+--USECASE1--
+     select  count(*) as total_calls,
+    sum(duration) as total_duration_seconds,
+    sum(duration)/60 as total_duration_minutes,
+    avg(duration) as avg_call_duration,
+    customer_id,
+    count(*) as calls_per_customer
+   from transformed_cdr
+   group by customer_id;
+
+--USECASE2--
+    select 
+    call_type,
+    count(*) as total_calls,
+    sum(duration) as total_duration,
+    sum(revenue) as total_revenue,
+    avg(duration) as avg_duration
+   from transformed_cdr
+   group by call_type;
+
+
+--USECASE3--
+   select 
+    count(*) as international_call_count,
+    sum(duration) as international_call_duration,
+    sum(revenue) as international_revenue,
+    (
+    count(*) * 100.0 /
+    (select count(*) from transformed_cdr)
+    ) as percentage_of_international_calls
+    from transformed_cdr
+     where isinternational = 1;
+--USECASE4--
+  select 
+    customer_id,
+   sum(revenue) as revenue_per_customer,
+    ( sum(revenue) * 100.0 /
+    (select sum(revenue) from transformed_cdr)
+    ) as percentage_contribution,
+  dense_rank() over (
+     order by sum(revenue) desc
+    ) as customer_rank
+  from transformed_cdr
+   group by customer_id
+  qualify customer_rank <= 2;
+
+--EMAIL ALERT--
+create or replace table high_usage_alert as
+select
+t.customer_id as caller,
+c.customer_name,
+c.plan_type,
+t.phone_number,
+count(*) as total_calls,
+sum(t.duration) as total_duration_seconds,
+sum(t.duration)/60 as total_duration_minutes,
+sum(t.revenue) as total_revenue,
+'pending' as alert_status
+from transformed_cdr t
+left join customer_master c
+on t.customer_id=c.phone_number
+group by
+t.customer_id,
+c.customer_name,
+c.plan_type,
+t.phone_number
+having sum(t.duration)>100;
+
+create or replace table email_alert_log(
+alert_id number autoincrement,
+alert_time timestamp,
+caller string,
+customer_name string,
+plan_type string,
+phone_number string,
+total_calls number,
+total_duration_seconds number,
+total_duration_minutes number,
+total_revenue number,
+alert_status string,
+message string
+);
+
+insert into email_alert_log(
+alert_time,
+caller,
+customer_name,
+plan_type,
+phone_number,
+total_calls,
+total_duration_seconds,
+total_duration_minutes,
+total_revenue,
+alert_status,
+message
+)
+
+
+select
+current_timestamp,
+caller,
+customer_name,
+plan_type,
+phone_number,
+total_calls,
+total_duration_seconds,
+total_duration_minutes,
+total_revenue,
+'email alert generated',
+'high usage alert generated for caller ' || caller
+from high_usage_alert;
+
+select * from email_alert_log;
+
+select
+plan_type,
+count(*) as alert_count
+from email_alert_log
+group by plan_type;
